@@ -108,6 +108,17 @@ pub struct DisplayState {
     /// Video decoded on the GPU can go on a display plane as it is
     /// (decision 0017), and hasn't been refused for this title.
     pub video_planes: bool,
+    /// What draws the UI (decision 0018).
+    pub ui_renderer: UiRenderer,
+}
+
+/// What draws the UI, for Settings > Diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiRenderer {
+    /// The GPU, with this OpenGL renderer ("Mesa Intel(R) Graphics (MTL)").
+    Gpu(String),
+    /// The CPU; with why, if the policy asked for the GPU and it couldn't.
+    Cpu(Option<String>),
 }
 
 impl DisplayState {

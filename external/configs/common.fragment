@@ -67,3 +67,12 @@ BR2_PACKAGE_FFMPEG_FILTERS=""
 # BR2_PACKAGE_FFMPEG_INDEVS is not set
 # BR2_PACKAGE_FFMPEG_OUTDEVS is not set
 BR2_PACKAGE_FFMPEG_EXTRACONF="--disable-avfilter --disable-avdevice --disable-network"
+
+# The UI is drawn by the GPU (decision 0018): Mesa's EGL on GBM with
+# OpenGL ES. Each board adds its GPU's driver; the shell opens libEGL and
+# libgbm at run time and draws with the CPU if they or the driver are
+# missing. No software OpenGL (llvmpipe, softpipe): the CPU renderer is
+# better at that.
+BR2_PACKAGE_MESA3D=y
+BR2_PACKAGE_MESA3D_OPENGL_EGL=y
+BR2_PACKAGE_MESA3D_OPENGL_ES=y

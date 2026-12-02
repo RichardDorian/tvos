@@ -28,3 +28,8 @@ BR2_PACKAGE_LINUX_FIRMWARE_IBT=y
 # Video decoding on the GPU (VA-API): Intel's media driver (iHD), Broadwell
 # and newer, Meteor Lake included. FFmpeg uses it through libva.
 BR2_PACKAGE_INTEL_MEDIADRIVER=y
+
+# The UI drawn by the GPU (decision 0018): Mesa's iris (Broadwell and newer,
+# Meteor Lake included). Its build needs a host LLVM (compiler only, not on
+# the box).
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_IRIS=y

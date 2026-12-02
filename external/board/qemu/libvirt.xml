@@ -1,7 +1,8 @@
 <!-- TV OS under libvirt / virt-manager. Same machine as run-qemu.sh.
      Installed by tools/libvirt-install.sh, which fills in @IMAGES@.
      What matters (the kernel has no drivers for anything else):
-       - video model virtio (not QXL/VGA/Bochs): the shell needs virtio-gpu KMS
+       - video model virtio (not QXL/VGA/Bochs): the shell needs virtio-gpu KMS,
+         with 3D acceleration so it can draw with the GPU (else the CPU draws)
        - direct kernel boot: there is no bootloader in the QEMU image
        - disks on the virtio bus, squashfs first (root=/dev/vda)
        - network model virtio
@@ -40,9 +41,12 @@
     <serial type="pty"><target port="0"/></serial>
     <console type="pty"><target type="serial" port="0"/></console>
     <input type="keyboard" bus="ps2"/>
-    <graphics type="spice" autoport="yes"><listen type="none"/><image compression="off"/></graphics>
+    <!-- 3D (virgl) so the shell draws the UI with the GPU (decision 0018):
+         SPICE with OpenGL needs a local viewer (listen none). -->
+    <graphics type="spice"><listen type="none"/><gl enable="yes"/><image compression="off"/></graphics>
     <video>
       <model type="virtio" heads="1" primary="yes">
+        <acceleration accel3d="yes"/>
         <resolution x="1920" y="1080"/>
       </model>
     </video>

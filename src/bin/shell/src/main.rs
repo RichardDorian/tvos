@@ -34,7 +34,8 @@ pub fn with_shell<R>(f: impl FnOnce(&mut app::Shell) -> R) -> Option<R> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: tvos-shell [--backend kms|desktop|headless] [--script \"<steps>\"] [--connect]\n\
+        "usage: tvos-shell [--backend kms|desktop|headless] [--script \"<steps>\"] [--connect] [--renderer cpu|gpu]\n\
+         --renderer: headless only (cpu by default); kms follows display-modes.toml\n\
          headless steps: boot, wait:<ms>, shot:<file.png>, or an action (up, down, left, right, ok, back, home, menu, ...)"
     );
     std::process::exit(2);
@@ -49,19 +50,27 @@ fn main() {
     };
     let mut script = String::new();
     let mut connect = false;
+    let mut gpu = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--backend" => backend = args.next().unwrap_or_else(|| usage()),
             "--script" => script = args.next().unwrap_or_else(|| usage()),
             "--connect" => connect = true,
+            "--renderer" => {
+                gpu = match args.next().as_deref() {
+                    Some("gpu") => true,
+                    Some("cpu") => false,
+                    _ => usage(),
+                }
+            }
             "-h" | "--help" => usage(),
             _ => usage(),
         }
     }
 
     match backend.as_str() {
-        "headless" => platform::headless::run(&script, connect),
+        "headless" => platform::headless::run(&script, connect, gpu),
         "kms" => {
             if let Err(e) = platform::kms::run() {
                 log::error!("kms backend: {e}");

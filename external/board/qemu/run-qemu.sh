@@ -10,14 +10,31 @@
 #
 # DATA_DISK=path boots with another data partition image (the smoke test
 # uses its own, so it never wipes this one).
+#
+# GPU=virgl (default): virtio-gpu with 3D (virgl, the host's OpenGL), so the
+# shell draws the UI with the GPU as on a box (decision 0018). GPU=none: no
+# 3D, the shell falls back to drawing with the CPU.
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 MODE="${1:-window}"
 QMP="${QMP_SOCKET:-$DIR/qmp.sock}"
 
-case "$MODE" in
-    headless) DISPLAY_OPTS="-display none" ;;
-    *)        DISPLAY_OPTS="-display gtk,zoom-to-fit=on" ;;
+GPU="${GPU:-virgl}"
+case "$GPU" in
+    virgl) GPU_DEV="virtio-gpu-gl-pci" ;;
+    none)  GPU_DEV="virtio-gpu-pci" ;;
+    *)     echo "GPU must be virgl or none" >&2; exit 2 ;;
+esac
+
+# virgl draws with the host's OpenGL: the display backend must have it
+# (egl-headless without a window: screendump still works).
+case "$MODE/$GPU" in
+    # egl-headless has no surface for QMP screendump: the screen is read
+    # over VNC on 127.0.0.1, display VNC_DISPLAY (tools/qemu-smoke.py).
+    headless/virgl) DISPLAY_OPTS="-display egl-headless -vnc 127.0.0.1:${VNC_DISPLAY:-47}" ;;
+    headless/*)     DISPLAY_OPTS="-display none" ;;
+    */virgl)        DISPLAY_OPTS="-display gtk,gl=on,zoom-to-fit=on" ;;
+    *)              DISPLAY_OPTS="-display gtk,zoom-to-fit=on" ;;
 esac
 
 BT_OPTS=""
@@ -34,7 +51,7 @@ exec qemu-system-x86_64 \
     -append "root=/dev/vda ro rootfstype=squashfs console=ttyS0 quiet loglevel=3 init=/sbin/init tvos.console=all drm.edid_firmware=Virtual-1:edid/tvos-tv.bin" \
     -drive file="$DIR/rootfs.squashfs",if=virtio,format=raw,readonly=on \
     -drive file="${DATA_DISK:-$DIR/data.ext4}",if=virtio,format=raw \
-    -vga none -device virtio-gpu-pci,xres=1920,yres=1080,edid=on \
+    -vga none -device $GPU_DEV,xres=1920,yres=1080,edid=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     -device qemu-xhci \
     -audiodev none,id=snd0 \

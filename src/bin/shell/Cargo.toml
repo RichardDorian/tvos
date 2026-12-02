@@ -11,7 +11,7 @@ default = ["desktop"]
 desktop = ["slint/backend-winit"]
 
 [dependencies]
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "renderer-femtovg"] }
 png = "0.17"
 serde.workspace = true
 toml.workspace = true
@@ -29,6 +29,9 @@ tvos-settings.workspace = true
 tvos-input.workspace = true
 tvos-display.workspace = true
 tvos-media.workspace = true
+# libEGL and libgbm, opened at run time (platform/gpu.rs): a box without
+# Mesa still starts, drawing with the CPU.
+libloading = "0.8"
 # Only for the headless `bench:` step (dumb buffers without display control).
 drm = "0.15"
 

@@ -86,6 +86,21 @@ pub struct DisplayPolicy {
     pub ui: Vec<ModeSpec>,
     pub playback: Vec<PlaybackModes>,
     pub refresh_matching: RefreshMatching,
+    /// What draws the UI (decision 0018).
+    pub renderer: Renderer,
+}
+
+/// What draws the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Renderer {
+    /// The GPU, through OpenGL ES (Slint's FemtoVG renderer on Mesa, EGL
+    /// and GBM). Where the GPU can't (no driver for it in the image, a
+    /// software OpenGL, EGL failing), the CPU draws instead and the shell
+    /// logs why.
+    Gpu,
+    /// The CPU (Slint's software renderer), always.
+    Cpu,
 }
 
 /// Kernel connector type names an `outputs` entry may use.
@@ -485,7 +500,7 @@ mod tests {
 
     #[test]
     fn display_policy_rejects_empty_ui() {
-        let text = "outputs = [\"HDMI-A\"]\nkeep_firmware_mode = true\nui = []\nplayback = []\n[refresh_matching]\ntolerance_hz = 0.01\nallow_multiples = true\nlinger_secs = 1\nvrr = false\n";
+        let text = "outputs = [\"HDMI-A\"]\nkeep_firmware_mode = true\nrenderer = \"gpu\"\nui = []\nplayback = []\n[refresh_matching]\ntolerance_hz = 0.01\nallow_multiples = true\nlinger_secs = 1\nvrr = false\n";
         assert!(DisplayPolicy::parse(Path::new("d.toml"), text).is_err());
     }
 }

@@ -1,13 +1,55 @@
+pub mod gpu;
 pub mod headless;
 pub mod kms;
 pub mod video;
 
-use slint::platform::software_renderer::{PremultipliedRgbaColor, TargetPixel};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, TargetPixel};
+use slint::platform::WindowAdapter;
+use std::rc::Rc;
 
 /// XRGB8888 as the scanout buffer stores it (little endian u32).
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
 pub struct Xrgb(pub u32);
+
+/// The window the UI is drawn in, by the CPU or by the GPU (decision 0018).
+#[derive(Clone)]
+pub enum UiWindow {
+    Cpu(Rc<MinimalSoftwareWindow>),
+    Gpu(Rc<gpu::GpuWindow>),
+}
+
+impl UiWindow {
+    pub fn adapter(&self) -> Rc<dyn WindowAdapter> {
+        match self {
+            Self::Cpu(w) => w.clone(),
+            Self::Gpu(w) => w.clone(),
+        }
+    }
+
+    pub fn window(&self) -> &slint::Window {
+        match self {
+            Self::Cpu(w) => w.window(),
+            Self::Gpu(w) => w.window(),
+        }
+    }
+
+    /// For Settings > Diagnostics; `why_cpu`: why the GPU isn't drawing.
+    pub fn renderer(&self, why_cpu: Option<String>) -> crate::app::UiRenderer {
+        match self {
+            Self::Cpu(_) => crate::app::UiRenderer::Cpu(why_cpu),
+            Self::Gpu(w) => crate::app::UiRenderer::Gpu(w.gl.renderer.clone()),
+        }
+    }
+
+    /// "CPU", or "GPU (<OpenGL renderer>)", for the logs.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Cpu(_) => "CPU".into(),
+            Self::Gpu(w) => format!("GPU ({})", w.gl.renderer),
+        }
+    }
+}
 
 /// A premultiplied colour ready to go over many pixels: red and blue in
 /// one word (`0x00RR00BB`), green alone, and what is left of the pixel

@@ -34,7 +34,11 @@ The box boots on a fresh data disk in the output directory (the image's
 own data.ext4, which `just run-qemu` uses, is left alone). Screenshots of
 each step go to the output directory.
 
-usage: tools/qemu-smoke.py <images-dir> <out-dir>
+The VM draws its UI with the GPU (virgl) unless GPU=none (the CPU then
+draws: the fallback); with virgl, screenshots are read over VNC
+(gvnccapture, from gtk-vnc).
+
+usage: [GPU=virgl|none] tools/qemu-smoke.py <images-dir> <out-dir>
 """
 
 import json
@@ -46,6 +50,8 @@ import sys
 import time
 
 IMAGES, OUT = sys.argv[1], sys.argv[2]
+# VNC display the VM's screen is read from with virgl (port 5900 + VNC).
+VNC = os.environ.setdefault("VNC_DISPLAY", "47")
 os.makedirs(OUT, exist_ok=True)
 QMP = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvos-qmp.sock")
 SERIAL = os.path.join(OUT, "serial.log")
@@ -88,10 +94,15 @@ class Qmp:
             time.sleep(0.45)
 
     def shot(self, name):
+        png = os.path.join(OUT, name + ".png")
+        if os.environ.get("GPU", "virgl") == "virgl":
+            # egl-headless has no surface for screendump: read the screen
+            # over VNC instead (run-qemu.sh listens on VNC_DISPLAY).
+            subprocess.run(["gvnccapture", "-q", "127.0.0.1:" + VNC, png], check=False)
+            return png
         ppm = os.path.join(OUT, name + ".ppm")
         self.cmd("screendump", filename=ppm)
         time.sleep(0.3)
-        png = os.path.join(OUT, name + ".png")
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", ppm, png], check=False)
         os.remove(ppm)
         return png

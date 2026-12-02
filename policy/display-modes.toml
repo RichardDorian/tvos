@@ -16,6 +16,13 @@ outputs = ["HDMI-A", "DP", "DVI-D", "eDP"]
 
 keep_firmware_mode = true
 
+# What draws the UI (docs/decisions/0018-gpu-rendering.md):
+#   "gpu"  the GPU, with OpenGL ES (Mesa). If the GPU can't (no Mesa driver
+#          for it, only a software OpenGL, EGL failing), the CPU draws and
+#          the shell logs why.
+#   "cpu"  the CPU, always (Slint's software renderer).
+renderer = "gpu"
+
 # Mode the UI runs in, in order of preference. The first one the TV supports
 # wins (refresh compared within 0.1 Hz). This is "Auto" in Settings. The
 # user may instead pick any resolution and refresh rate the TV offers

@@ -70,14 +70,18 @@ D-pad behaviour unit-tested and the views dumb.
 
 Backends (`src/bin/shell/src/platform/`):
 
-* `kms`: the device. Opens `/dev/dri/card*`, picks the mode, presents dumb
-  buffers (page flips on real GPUs, damage copies on virtual ones; decision
+* `kms`: the device. Opens `/dev/dri/card*`, picks the mode, presents
+  frames (page flips on real GPUs, damage copies on virtual ones; decision
   0007), reads `/dev/input/event*` directly with key repeat at the design
   system's 8 steps/s. `video.rs` puts the player's frames under the UI.
+  The UI is drawn by the GPU (`gpu.rs`: FemtoVG on EGL/GBM, buffers
+  flipped to as they are) or by the CPU into dumb buffers, as
+  `display-modes.toml` says (decision 0018).
 * desktop (in `main.rs`): a Slint window on a development PC; keyboard =
   remote.
 * `headless`: renders PNGs from a scripted key sequence with simulated
-  time; used for screenshots and UI regression checks.
+  time; used for screenshots and UI regression checks. `--renderer gpu`
+  draws them with the GPU (a render node of this PC) instead of the CPU.
 
 ## What this build does not do yet
 

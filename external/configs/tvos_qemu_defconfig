@@ -22,3 +22,7 @@ BR2_PACKAGE_LINUX_FIRMWARE_IBT=y
 # The Bluetooth testbed: virtual controllers (btvirt) and a virtual speaker
 # (services.d/bt-testbed.toml).
 BR2_PACKAGE_BLUEZ_BTVIRT=y
+
+# The UI drawn by the GPU (decision 0018): virgl, virtio-gpu's 3D (the
+# host's OpenGL; run-qemu.sh turns it on).
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_VIRGL=y

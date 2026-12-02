@@ -32,3 +32,9 @@ commit, so a driver or TV that never completes a flip can't freeze the UI.
 A next flip refused as busy meanwhile skips that frame. Frame pacing
 (`next_vblank`) uses the event's kernel timestamp (CLOCK_MONOTONIC, the
 clock of `Instant`), not the time the event was read.
+
+## GPU drawing (added later)
+
+With the UI drawn by the GPU (decision 0018) both paths flip to the GPU's
+buffer: on virtio-gpu with virgl that buffer is already on the host. The
+damage path remains for frames the CPU draws (the fallback, video).

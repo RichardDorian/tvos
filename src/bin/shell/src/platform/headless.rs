@@ -1,7 +1,8 @@
 //! Headless backend: render frames to PNG from a scripted key sequence.
 //! Time is simulated, so animations settle deterministically.
 
-use crate::platform::Xrgb;
+use crate::platform::gpu::{self, GpuWindow};
+use crate::platform::{UiWindow, Xrgb};
 use crate::{app, services, with_shell, AppWindow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -27,12 +28,12 @@ impl slint::platform::EventLoopProxy for Proxy {
 }
 
 struct Headless {
-    window: Rc<MinimalSoftwareWindow>,
+    window: UiWindow,
 }
 
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
+        Ok(self.window.adapter())
     }
     fn duration_since_start(&self) -> Duration {
         Duration::from_millis(NOW_MS.load(Ordering::Relaxed))
@@ -64,11 +65,27 @@ fn advance(ms: u64) {
     }
 }
 
-fn shoot(window: &MinimalSoftwareWindow, buf: &mut [Xrgb], path: &str) {
-    window.request_redraw();
-    window.draw_if_needed(|r| {
-        r.render(buf, W as usize);
-    });
+fn shoot(window: &UiWindow, buf: &mut [Xrgb], path: &str) {
+    window.window().request_redraw();
+    match window {
+        UiWindow::Cpu(w) => {
+            w.draw_if_needed(|r| {
+                r.render(buf, W as usize);
+            });
+        }
+        UiWindow::Gpu(w) => {
+            w.draw_if_needed(|r| {
+                let t = std::time::Instant::now();
+                let read = w.gl.read_frame(|| r.render(), |rgba| {
+                    gpu::copy_changed_rows(rgba, (W as usize, H as usize), gpu::xrgb_bytes(buf), W as usize, gpu::xrgb);
+                });
+                match read {
+                    Ok(()) => log::info!("gpu: frame drawn and read back in {:?}", t.elapsed()),
+                    Err(e) => log::error!("gpu: {e}"),
+                }
+            });
+        }
+    }
     let file = std::fs::File::create(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W, H);
     enc.set_color(png::ColorType::Rgb);
@@ -92,6 +109,7 @@ struct FakeTv {
     tv_vrr: Option<(f64, f64)>,
     hdr: bool,
     offered: Vec<tvos_display::Mode>,
+    ui_renderer: app::UiRenderer,
 }
 
 impl FakeTv {
@@ -99,7 +117,7 @@ impl FakeTv {
     /// 120 Hz at 1080p and 60 at 2160p, a few PC resolutions, GPU with VRR.
     /// `tv-novrr`: the same TV, GPU without VRR.
     /// `tv-basic`: 1080p SDR, 50 and 60 Hz only, no VRR.
-    fn new(kind: &str) -> Self {
+    fn new(kind: &str, ui_renderer: app::UiRenderer) -> Self {
         use tvos_display::Mode;
         let m = Mode::new(1920, 1080, 60.0);
         let film = [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
@@ -112,7 +130,7 @@ impl FakeTv {
             "tv-novrr" => (false, Some((48.0, 120.0)), true, tv),
             _ => (false, None, false, vec![Mode::new(1920, 1080, 50.0), m]),
         };
-        Self { mode: m.into(), ui_mode: m.into(), gpu_vrr, tv_vrr, hdr, offered }
+        Self { mode: m.into(), ui_mode: m.into(), gpu_vrr, tv_vrr, hdr, offered, ui_renderer }
     }
 }
 
@@ -139,6 +157,7 @@ impl app::Host for FakeTv {
             driver: if self.gpu_vrr { "amdgpu" } else { "i915" }.into(),
             max_bpc: Some((8, 12)),
             hdr_metadata: self.hdr,
+            ui_renderer: self.ui_renderer.clone(),
         })
     }
     fn set_blank(&self, _: bool) {}
@@ -229,12 +248,38 @@ fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// The first render node, for drawing with the GPU without a display.
+fn render_node() -> Option<std::path::PathBuf> {
+    let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("renderD")))
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
 /// `connect`: talk to the real services (integration tests) instead of none.
-pub fn run(script: &str, connect: bool) {
+/// `gpu`: draw with the GPU (a render node) instead of the CPU.
+pub fn run(script: &str, connect: bool, gpu: bool) {
     LIVE.store(connect, Ordering::Relaxed);
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let window = if gpu {
+        let node = render_node().unwrap_or_else(|| {
+            log::error!("gpu: no render node in /dev/dri");
+            std::process::exit(1);
+        });
+        let gl = gpu::Gl::open(&node, (W, H)).unwrap_or_else(|e| {
+            log::error!("gpu: {e}");
+            std::process::exit(1);
+        });
+        UiWindow::Gpu(GpuWindow::new(gl).expect("FemtoVG renderer"))
+    } else {
+        UiWindow::Cpu(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+    };
+    log::info!("drawing with the {}", window.describe());
     slint::platform::set_platform(Box::new(Headless { window: window.clone() })).expect("platform");
-    window.set_size(PhysicalSize::new(W, H));
+    window.window().set_size(PhysicalSize::new(W, H));
 
     let ui = AppWindow::new().expect("create window");
     ui.show().expect("show");
@@ -428,10 +473,13 @@ pub fn run(script: &str, connect: bool) {
             with_shell(|s| s.update(services::Update::Net(Some(status))));
             advance(300);
         } else if let Some(card) = step.strip_prefix("bench:") {
-            bench(&window, &mut buf, card);
+            match &window {
+                UiWindow::Cpu(w) => bench(w, &mut buf, card),
+                UiWindow::Gpu(_) => log::error!("bench: only with the CPU renderer"),
+            }
         } else if matches!(step, "tv" | "tv-novrr" | "tv-basic") {
             with_shell(|s| {
-                s.set_host(Rc::new(FakeTv::new(step)));
+                s.set_host(Rc::new(FakeTv::new(step, window.renderer(None))));
                 s.sync();
             });
         } else if step == "boot" {

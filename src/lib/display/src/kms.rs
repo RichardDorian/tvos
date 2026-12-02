@@ -6,6 +6,10 @@
 //! max bpc) is set through the same device. Video decoded on the GPU can go
 //! on its own plane, the UI on one above it (`planes`, decision 0017);
 //! otherwise the UI path only needs the primary plane.
+//!
+//! The UI is drawn by the CPU into our dumb buffers, or by the GPU into
+//! buffers of its own (GBM), which are imported and flipped to as they are
+//! ([`KmsDisplay::present_gpu`], decision 0018).
 
 use crate::edid::{self, Edid};
 use crate::hdr::{self, Eotf, Mastering, SdrInHdr};
@@ -175,6 +179,10 @@ pub struct KmsDisplay {
     /// Video framebuffers let go of: destroyed after the next flip (taking
     /// one away while the screen shows it would turn its plane off).
     retired: Vec<VideoFb>,
+    /// A GPU buffer is on screen (see [`Self::present_gpu`]), not ours.
+    gpu_front: Option<framebuffer::Handle>,
+    /// `/dev/dri/cardN`, for finding its render node.
+    path: std::path::PathBuf,
 }
 
 /// How long one wait for a page flip event lasts, and how many are made
@@ -353,6 +361,8 @@ impl KmsDisplay {
             ui_front: 0,
             ui_on: false,
             retired: Vec::new(),
+            gpu_front: None,
+            path: path.to_path_buf(),
         })
     }
 
@@ -430,6 +440,10 @@ impl KmsDisplay {
         // A full-screen change covers whatever the older buffer lacks.
         let full = damage.iter().any(|&(x, y, dw, dh)| x <= 0 && y <= 0 && x + dw as i32 >= w as i32 && y + dh as i32 >= h as i32);
         let older = if self.present == Present::Flip && !full { self.prev_damage.as_slice() } else { &[] };
+        // After a GPU frame our buffers are older than the screen: all of
+        // the shadow goes.
+        let whole = [(0, 0, w, h)];
+        let damage = if self.gpu_front.is_some() { &whole[..] } else { damage };
         let rects = copy_rects(damage, older, w, h);
         let stride_dst = self.stride();
         let hdr = self.hdr.take();
@@ -454,6 +468,18 @@ impl KmsDisplay {
     /// the rectangles that changed (x, y, w, h); only [`Present::Damage`]
     /// uses it.
     pub fn present(&mut self, damage: &[(i32, i32, u32, u32)]) -> io::Result<()> {
+        if self.present == Present::Damage && self.gpu_front.is_some() {
+            // A GPU buffer is on screen: ours goes back with a flip, and
+            // shows whole (callers present a full frame after GPU ones).
+            self.settle_flip();
+            let fb = self.fbs[self.back];
+            match self.card.page_flip(self.crtc, fb, PageFlipFlags::EVENT, None) {
+                Ok(()) => self.wait_flip()?,
+                Err(_) => self.card.set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(self.current))?,
+            }
+            self.gpu_front = None;
+            return Ok(());
+        }
         if self.present == Present::Damage {
             let (w, h) = self.size();
             let clips: Vec<ClipRect> = damage
@@ -485,8 +511,56 @@ impl KmsDisplay {
                 self.card.set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], mode)?;
             }
         }
+        self.gpu_front = None;
         self.back ^= 1;
         Ok(())
+    }
+
+    /// The render node of this card (`/dev/dri/renderD*`), where the GPU
+    /// draws: our card's file is the display's, and GPU memory allocated
+    /// through it would share handles with the framebuffers made here.
+    pub fn render_node(&self) -> Option<std::path::PathBuf> {
+        let name = self.path.file_name()?;
+        let dir = Path::new("/sys/class/drm").join(name).join("device/drm");
+        let mut nodes: Vec<_> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().filter(|n| n.starts_with("renderD")).map(|n| Path::new("/dev/dri").join(n)))
+            .collect();
+        nodes.sort();
+        nodes.into_iter().next()
+    }
+
+    /// Make a buffer the GPU drew (its DMA-BUF) a framebuffer that
+    /// [`Self::present_gpu`] can show. Released with [`Self::release_gpu`].
+    pub fn import_gpu(&self, fd: BorrowedFd<'_>, d: &Dmabuf) -> io::Result<VideoFb> {
+        planes::import(&self.card, fd, d)
+    }
+
+    /// Let go of a framebuffer made by [`Self::import_gpu`]; the screen
+    /// must not show it (it shows the one presented since).
+    pub fn release_gpu(&self, f: VideoFb) {
+        planes::release(&self.card, f);
+    }
+
+    /// Show a frame the GPU drew (`fb`, from [`Self::import_gpu`], at the
+    /// screen's size) on the primary plane, and wait until it is on screen.
+    /// False if it was skipped (a late flip still pending): the screen
+    /// still shows the one before.
+    pub fn present_gpu(&mut self, fb: framebuffer::Handle) -> io::Result<bool> {
+        self.settle_flip();
+        match self.card.page_flip(self.crtc, fb, PageFlipFlags::EVENT, None) {
+            Ok(()) => self.wait_flip()?,
+            Err(e) if self.flip_pending && e.raw_os_error() == Some(libc::EBUSY) => return Ok(false),
+            Err(_) => self.card.set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(self.current))?,
+        }
+        if self.gpu_front.is_none() {
+            // Our buffers are now older than the screen: the next frame
+            // drawn into them is drawn whole by the caller.
+            self.prev_damage.clear();
+        }
+        self.gpu_front = Some(fb);
+        Ok(true)
     }
 
     /// Wait for the flip event (vblank-paced), but not forever: a driver or
@@ -544,6 +618,11 @@ impl KmsDisplay {
         }
     }
 
+    /// The framebuffer on screen: a GPU one or ours.
+    fn front_fb(&self) -> framebuffer::Handle {
+        self.gpu_front.unwrap_or(self.fbs[self.front()])
+    }
+
     fn front(&self) -> usize {
         match self.present {
             Present::Flip => self.back ^ 1,
@@ -559,7 +638,7 @@ impl KmsDisplay {
 
     /// Light the screen again with the last presented frame.
     pub fn unblank(&mut self) -> io::Result<()> {
-        let front = self.fbs[self.front()];
+        let front = self.front_fb();
         self.card.set_crtc(self.crtc, Some(front), (0, 0), &[self.connector], Some(self.current))
     }
 
@@ -608,7 +687,7 @@ impl KmsDisplay {
             log::info!("display: now {}", mode.label());
             return Ok(());
         }
-        let front = self.fbs[self.front()];
+        let front = self.front_fb();
         self.card.set_crtc(self.crtc, Some(front), (0, 0), &[self.connector], Some(m))?;
         self.current = m;
         self.info.mode = mode;
@@ -658,6 +737,7 @@ impl KmsDisplay {
         self.prev_damage.clear();
         self.last_flip = None;
         self.current = mode;
+        self.gpu_front = None;
         Ok(())
     }
 
@@ -768,6 +848,7 @@ impl KmsDisplay {
         self.prev_damage.clear();
         self.last_flip = None;
         self.current = m;
+        self.gpu_front = None;
         self.info.mode = target;
         self.sdr_bpc = self.sdr_bpc.or(self.info.max_bpc.map(|(v, _)| v));
         if let Some(old) = self.hdr_blob.replace(hdr_blob) {
@@ -928,6 +1009,7 @@ impl KmsDisplay {
         self.card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK, req)?;
         self.wait_flip()?;
         self.in_planes = true;
+        self.gpu_front = None;
         match ui {
             UiPlane::Off => self.ui_on = false,
             UiPlane::New if self.ui_bufs.is_some() => {

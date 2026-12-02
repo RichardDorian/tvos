@@ -2,7 +2,7 @@
 //! report about themselves (EDID, ELD, USB and codec descriptors), and what
 //! the box does with it. Values only, as the devices state them.
 
-use crate::app::DisplayState;
+use crate::app::{DisplayState, UiRenderer};
 use tvos_display::edid::{Edid, VrrSource};
 use tvos_display::Mode;
 use tvos_ipc::{AudioOutput, AudioStatus};
@@ -95,6 +95,7 @@ pub fn display_lines(d: Option<&DisplayState>) -> Vec<Line> {
     if d.ui_mode != d.mode {
         out.push(line("Menus", format!("{} × {} · {}", d.ui_mode.width, d.ui_mode.height, d.ui_mode.rate_label())));
     }
+    out.push(renderer_line(&d.ui_renderer));
     let mut l = line("Output signal", "8-bit RGB · SDR");
     l.description = match d.max_bpc {
         Some((_, max)) => format!("The driver allows up to {max} bits per colour on this output."),
@@ -148,6 +149,25 @@ pub fn display_lines(d: Option<&DisplayState>) -> Vec<Line> {
         }
     }
     out
+}
+
+/// Whether Slint draws the UI with the GPU or the CPU.
+fn renderer_line(r: &UiRenderer) -> Line {
+    match r {
+        UiRenderer::Gpu(gl) => {
+            let mut l = line("UI rendering", "GPU");
+            l.description = format!("Slint's FemtoVG renderer, OpenGL ES on {gl}.");
+            l
+        }
+        UiRenderer::Cpu(why) => {
+            let mut l = line("UI rendering", "CPU");
+            l.description = match why {
+                Some(why) => format!("Slint's software renderer: the GPU can't ({why})."),
+                None => "Slint's software renderer, as display-modes.toml says.".into(),
+            };
+            l
+        }
+    }
 }
 
 /// Who the TV is.
@@ -448,6 +468,7 @@ mod tests {
             driver: "virtio_gpu".into(),
             max_bpc: None,
             hdr_metadata: false,
+            ui_renderer: UiRenderer::Cpu(Some("no render node".into())),
         };
         let lines = display_lines(Some(&d));
         let get = |label: &str| lines.iter().find(|l| l.label == label).map(|l| l.value.clone()).unwrap_or_default();
@@ -459,5 +480,8 @@ mod tests {
         assert_eq!(get("E-AC-3"), "8 ch · Atmos");
         assert_eq!(get("1920 × 1080 (native)"), "2 rates");
         assert_eq!(lines[0].header, "DISPLAY · TVOS Test TV");
+        let r = lines.iter().find(|l| l.label == "UI rendering").unwrap();
+        assert_eq!((r.value.as_str(), r.description.as_str()), ("CPU", "Slint's software renderer: the GPU can't (no render node)."));
+        assert_eq!(renderer_line(&UiRenderer::Gpu("virgl".into())).value, "GPU");
     }
 }

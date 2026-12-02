@@ -1,10 +1,17 @@
 //! Device backend: the shell owns the display through KMS and reads input
 //! straight from evdev. Slint is used only as a renderer: it draws into our
 //! scanout buffers and we decide when to flip them.
+//!
+//! The renderer is the GPU's or the CPU's (display-modes.toml `renderer`,
+//! decision 0018). With the GPU, frames are drawn into GBM buffers and
+//! flipped to as they are; where the CPU needs the pixels (the UI over
+//! video, an HDR signal), the GPU's frame is read back and goes the CPU's
+//! way from there.
 
 use crate::app::{DisplayState, Host};
+use crate::platform::gpu::{self, GpuWindow};
 use crate::platform::video::{PlaneOutcome, VideoLayer};
-use crate::platform::Xrgb;
+use crate::platform::{UiWindow, Xrgb};
 use crate::{services, with_shell, AppWindow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{EventLoopProxy, Platform, WindowAdapter, WindowEvent};
@@ -16,7 +23,7 @@ use std::time::{Duration, Instant};
 use tvos_display::kms::KmsDisplay;
 use tvos_display::Mode;
 use tvos_input::{EvdevReader, InputEvent};
-use tvos_policy::{DisplayPolicy, Keymap};
+use tvos_policy::{DisplayPolicy, Keymap, Renderer};
 
 enum Event {
     Input(InputEvent),
@@ -38,8 +45,40 @@ impl EventLoopProxy for Proxy {
     }
 }
 
+/// Frame times, logged every 120 frames.
+#[derive(Default)]
+struct Stats {
+    frames: u32,
+    render: Duration,
+    present: Duration,
+    worst: Duration,
+    first_done: bool,
+}
+
+impl Stats {
+    fn add(&mut self, rendered: Duration, total: Duration, start: Instant) {
+        self.frames += 1;
+        self.render += rendered;
+        self.present += total.saturating_sub(rendered);
+        self.worst = self.worst.max(total);
+        if self.frames == 120 {
+            log::info!(
+                "frames: render avg {:?}, present avg {:?}, worst {:?}",
+                self.render / self.frames,
+                self.present / self.frames,
+                self.worst
+            );
+            *self = Stats { first_done: true, ..Default::default() };
+        }
+        if !self.first_done {
+            log::info!("first frame on screen after {:?} (rendered in {total:?})", start.elapsed());
+            self.first_done = true;
+        }
+    }
+}
+
 struct Kms {
-    window: Rc<MinimalSoftwareWindow>,
+    window: UiWindow,
     display: Rc<RefCell<KmsDisplay>>,
     /// The frame, in ordinary (cached) memory: Slint renders here, then the
     /// changed rectangles are copied to the scanout buffer. See
@@ -61,7 +100,7 @@ struct Kms {
 
 impl Platform for Kms {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
+        Ok(self.window.adapter())
     }
 
     fn duration_since_start(&self) -> Duration {
@@ -74,8 +113,7 @@ impl Platform for Kms {
 
     fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
         let rx = self.rx.borrow_mut().take().ok_or("event loop already ran")?;
-        let mut first_frame = true;
-        let (mut frames, mut render_total, mut present_total, mut worst) = (0u32, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let mut stats = Stats::default();
         loop {
             slint::platform::update_timers_and_animations();
 
@@ -85,104 +123,28 @@ impl Platform for Kms {
             if resized {
                 self.size.set(size);
                 *self.shadow.borrow_mut() = vec![Xrgb(0); (size.0 * size.1) as usize];
-                fit_window(&self.window, size);
+                if let UiWindow::Gpu(w) = &self.window {
+                    // The display shows its own (black) buffers since the
+                    // mode change: the old surface's can go.
+                    if let Err(e) = w.gl.resize(size, Some(&self.display.borrow())) {
+                        log::error!("gpu: {e}");
+                    }
+                }
+                fit_window(self.window.window(), size);
             }
 
             let playing_video = self.video.borrow().is_some();
             if playing_video && !self.blanked.get() {
-                let width = self.size.get().0 as usize;
-                let mut v = self.video.borrow_mut();
-                let v = v.as_mut().unwrap();
-                let ui = self.window.draw_if_needed(|renderer| {
-                    if resized || v.fresh {
-                        renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
-                        renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
-                        v.fresh = false;
-                    }
-                    let region = renderer.render(&mut v.overlay, width);
-                    let rects: Vec<(i32, i32, u32, u32)> = region.iter().map(|(p, s)| (p.x, p.y, s.width, s.height)).collect();
-                    v.ui_rendered(&rects);
-                });
-                // The frame due when the next refresh starts (from the last
-                // page flip); without flips, half a refresh from now.
-                let lead = {
-                    let d = self.display.borrow();
-                    d.next_vblank()
-                        .map(|t| t.saturating_duration_since(Instant::now()))
-                        .unwrap_or_else(|| Duration::from_secs_f64(0.5 / d.info.mode.refresh.max(1.0)))
-                };
-                let new = v.tick(lead);
-                if v.planes() && (new || (ui && v.on_plane())) {
-                    // The frame on the video plane as it is, the UI above.
-                    let mut disp = self.display.borrow_mut();
-                    if let PlaneOutcome::Refused(why) = v.present_planes(&mut disp, ui) {
-                        self.planes_refused.set(true);
-                        v.close(&mut disp);
-                        // Black and the UI until the player sends pixels.
-                        if let Err(e) = disp.present_frame(|px, stride| v.compose(px, stride)) {
-                            log::error!("present failed: {e}");
-                        }
-                        let _ = slint::invoke_from_event_loop(move || {
-                            with_shell(|s| s.video_planes_refused(why));
-                        });
-                    }
-                } else if new || ui {
-                    // Straight into the scanout buffer, one pass.
-                    if let Err(e) = self.display.borrow_mut().present_frame(|px, stride| v.compose(px, stride)) {
-                        log::error!("present failed: {e}");
-                    }
-                }
+                self.draw_video(resized);
             } else if !self.blanked.get() {
-                let width = self.size.get().0 as usize;
-                let mut disp = self.display.borrow_mut();
                 let redraw_all = self.redraw_all.replace(false);
-                self.window.draw_if_needed(|renderer| {
-                    if resized || redraw_all {
-                        // Nothing of the old frame is reusable: draw it all.
-                        renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
-                        renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
-                    }
-                    let t = Instant::now();
-                    let mut shadow = self.shadow.borrow_mut();
-                    let region = renderer.render(&mut shadow, width);
-                    let rendered = t.elapsed();
-                    let damage: Vec<(i32, i32, u32, u32)> =
-                        region.iter().map(|(p, s)| (p.x, p.y, s.width, s.height)).collect();
-                    let px: &[u32] = unsafe { std::slice::from_raw_parts(shadow.as_ptr() as *const u32, shadow.len()) };
-                    if let Err(e) = disp.present_shadow(px, width, &damage) {
-                        log::error!("present failed: {e}");
-                    }
-                    if t.elapsed() > Duration::from_millis(17) {
-                        let area: u64 = damage.iter().map(|d| d.2 as u64 * d.3 as u64).sum();
-                        log::debug!(
-                            "slow frame: render {rendered:?}, present {:?}, {} rects, {} kpx",
-                            t.elapsed() - rendered,
-                            damage.len(),
-                            area / 1000
-                        );
-                    }
-                    // Frame-time stats, every 120 frames.
-                    frames += 1;
-                    render_total += rendered;
-                    present_total += t.elapsed() - rendered;
-                    worst = worst.max(t.elapsed());
-                    if frames == 120 {
-                        log::info!(
-                            "frames: render avg {:?}, present avg {:?}, worst {:?}",
-                            render_total / frames,
-                            present_total / frames,
-                            worst
-                        );
-                        (frames, render_total, present_total, worst) = (0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
-                    }
-                    if first_frame {
-                        log::info!("first frame on screen after {:?} (rendered in {:?})", self.start.elapsed(), t.elapsed());
-                        first_frame = false;
-                    }
-                });
+                match &self.window {
+                    UiWindow::Cpu(w) => self.draw_cpu(w, resized || redraw_all, &mut stats),
+                    UiWindow::Gpu(w) => self.draw_gpu(w, resized || redraw_all, &mut stats),
+                }
             }
 
-            let timeout = if self.window.has_active_animations() && !self.blanked.get() {
+            let timeout = if self.window.window().has_active_animations() && !self.blanked.get() {
                 Duration::ZERO
             } else if playing_video && self.video.borrow().as_ref().is_some_and(|v| v.running()) {
                 // Frames are due every few milliseconds; presenting waits
@@ -219,13 +181,177 @@ impl Platform for Kms {
     }
 }
 
+impl Kms {
+    /// The UI alone, drawn by the CPU into the shadow, the changed
+    /// rectangles copied to the screen. `all`: nothing of the old frame is
+    /// reusable (new buffers).
+    fn draw_cpu(&self, window: &MinimalSoftwareWindow, all: bool, stats: &mut Stats) {
+        let width = self.size.get().0 as usize;
+        let mut disp = self.display.borrow_mut();
+        window.draw_if_needed(|renderer| {
+            if all {
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+                renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            }
+            let t = Instant::now();
+            let mut shadow = self.shadow.borrow_mut();
+            let region = renderer.render(&mut shadow, width);
+            let rendered = t.elapsed();
+            let damage: Vec<(i32, i32, u32, u32)> = region.iter().map(|(p, s)| (p.x, p.y, s.width, s.height)).collect();
+            let px: &[u32] = unsafe { std::slice::from_raw_parts(shadow.as_ptr() as *const u32, shadow.len()) };
+            if let Err(e) = disp.present_shadow(px, width, &damage) {
+                log::error!("present failed: {e}");
+            }
+            if t.elapsed() > Duration::from_millis(17) {
+                let area: u64 = damage.iter().map(|d| d.2 as u64 * d.3 as u64).sum();
+                log::debug!(
+                    "slow frame: render {rendered:?}, present {:?}, {} rects, {} kpx",
+                    t.elapsed() - rendered,
+                    damage.len(),
+                    area / 1000
+                );
+            }
+            stats.add(rendered, t.elapsed(), self.start);
+        });
+    }
+
+    /// The UI alone, drawn by the GPU. In SDR the frame is shown as it is;
+    /// in HDR it is read back and converted by the display like the CPU's.
+    fn draw_gpu(&self, window: &GpuWindow, all: bool, stats: &mut Stats) {
+        let (w, h) = self.size.get();
+        let mut disp = self.display.borrow_mut();
+        if all {
+            window.request_redraw();
+        }
+        let gl = &window.gl;
+        window.draw_if_needed(|renderer| {
+            let t = Instant::now();
+            if disp.hdr().is_none() {
+                if let Err(e) = renderer.render() {
+                    log::error!("gpu: {e}");
+                    return;
+                }
+                let rendered = t.elapsed();
+                if let Err(e) = gl.present(&mut disp) {
+                    log::error!("present failed: {e}");
+                }
+                if t.elapsed() > Duration::from_millis(17) {
+                    log::debug!("slow frame: render {rendered:?}, present {:?}", t.elapsed() - rendered);
+                }
+                stats.add(rendered, t.elapsed(), self.start);
+                return;
+            }
+            let mut shadow = self.shadow.borrow_mut();
+            let read = gl.read_frame(
+                || renderer.render(),
+                |rgba| gpu::copy_changed_rows(rgba, (w as usize, h as usize), gpu::xrgb_bytes(&mut shadow), w as usize, gpu::xrgb),
+            );
+            let damage = match read {
+                Ok(_) if all => vec![(0, 0, w, h)],
+                Ok(d) => d,
+                Err(e) => return log::error!("gpu: {e}"),
+            };
+            let rendered = t.elapsed();
+            if damage.is_empty() {
+                return;
+            }
+            let px: &[u32] = unsafe { std::slice::from_raw_parts(shadow.as_ptr() as *const u32, shadow.len()) };
+            if let Err(e) = disp.present_shadow(px, w as usize, &damage) {
+                log::error!("present failed: {e}");
+            }
+            gl.screen_left();
+            stats.add(rendered, t.elapsed(), self.start);
+        });
+    }
+
+    /// Video playing under the UI: the UI is drawn into the overlay (by
+    /// the CPU, or by the GPU and read back), the frame due is composed
+    /// with it, or put on the video plane.
+    fn draw_video(&self, resized: bool) {
+        let (width, height) = self.size.get();
+        let mut v = self.video.borrow_mut();
+        let v = v.as_mut().unwrap();
+        let ui = match &self.window {
+            UiWindow::Cpu(window) => window.draw_if_needed(|renderer| {
+                if resized || v.fresh {
+                    renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+                    renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+                    v.fresh = false;
+                }
+                let region = renderer.render(&mut v.overlay, width as usize);
+                let rects: Vec<(i32, i32, u32, u32)> = region.iter().map(|(p, s)| (p.x, p.y, s.width, s.height)).collect();
+                v.ui_rendered(&rects);
+            }),
+            UiWindow::Gpu(window) => {
+                if resized || v.fresh {
+                    window.request_redraw();
+                }
+                let mut changed = false;
+                window.draw_if_needed(|renderer| {
+                    let read = window.gl.read_frame(
+                        || renderer.render(),
+                        |rgba| {
+                            let overlay = gpu::overlay_bytes(&mut v.overlay);
+                            gpu::copy_changed_rows(rgba, (width as usize, height as usize), overlay, width as usize, gpu::premultiplied)
+                        },
+                    );
+                    let rects = match read {
+                        Ok(_) if v.fresh || resized => vec![(0, 0, width, height)],
+                        Ok(r) => r,
+                        Err(e) => return log::error!("gpu: {e}"),
+                    };
+                    v.fresh = false;
+                    changed = !rects.is_empty();
+                    v.ui_rendered(&rects);
+                });
+                changed
+            }
+        };
+        // The frame due when the next refresh starts (from the last
+        // page flip); without flips, half a refresh from now.
+        let lead = {
+            let d = self.display.borrow();
+            d.next_vblank()
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| Duration::from_secs_f64(0.5 / d.info.mode.refresh.max(1.0)))
+        };
+        let new = v.tick(lead);
+        if v.planes() && (new || (ui && v.on_plane())) {
+            // The frame on the video plane as it is, the UI above.
+            let mut disp = self.display.borrow_mut();
+            if let PlaneOutcome::Refused(why) = v.present_planes(&mut disp, ui) {
+                self.planes_refused.set(true);
+                v.close(&mut disp);
+                // Black and the UI until the player sends pixels.
+                if let Err(e) = disp.present_frame(|px, stride| v.compose(px, stride)) {
+                    log::error!("present failed: {e}");
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_shell(|s| s.video_planes_refused(why));
+                });
+            }
+        } else if new || ui {
+            // Straight into the scanout buffer, one pass.
+            if let Err(e) = self.display.borrow_mut().present_frame(|px, stride| v.compose(px, stride)) {
+                log::error!("present failed: {e}");
+            }
+        } else {
+            return;
+        }
+        if let UiWindow::Gpu(window) = &self.window {
+            window.gl.screen_left();
+        }
+    }
+}
+
 struct KmsHost {
     display: Rc<RefCell<KmsDisplay>>,
     video: Rc<RefCell<Option<VideoLayer>>>,
     redraw_all: Rc<Cell<bool>>,
     planes_refused: Rc<Cell<bool>>,
     blanked: Rc<Cell<bool>>,
-    window: Rc<MinimalSoftwareWindow>,
+    window: UiWindow,
+    ui_renderer: crate::app::UiRenderer,
     /// The last title's video buffers, for the next one.
     spare: RefCell<Option<crate::platform::video::Spare>>,
 }
@@ -252,6 +378,7 @@ impl Host for KmsHost {
             max_bpc: d.info.max_bpc,
             hdr_metadata: d.info.hdr_metadata,
             video_planes: d.info.video_planes && !self.planes_refused.get(),
+            ui_renderer: self.ui_renderer.clone(),
         })
     }
 
@@ -266,7 +393,7 @@ impl Host for KmsHost {
         }
         self.blanked.set(blank);
         if !blank {
-            self.window.request_redraw();
+            self.window.window().request_redraw();
         }
     }
 
@@ -294,7 +421,7 @@ impl Host for KmsHost {
         if let Some(v) = self.video.borrow_mut().as_mut() {
             v.display_reset();
         }
-        self.window.request_redraw();
+        self.window.window().request_redraw();
         r
     }
 
@@ -309,7 +436,7 @@ impl Host for KmsHost {
         if let Some(v) = self.video.borrow_mut().as_mut() {
             v.display_reset();
         }
-        self.window.request_redraw();
+        self.window.window().request_redraw();
         (m.map_err(|e| e.to_string()), h.map_err(|e| e.to_string()))
     }
 
@@ -346,12 +473,12 @@ impl Host for KmsHost {
             // The next title may well take the plane.
             self.planes_refused.set(false);
         }
-        self.window.request_redraw();
+        self.window.window().request_redraw();
     }
 
     fn set_ui_mode(&self, mode: Mode) -> Result<(), String> {
         let r = self.display.borrow_mut().set_ui_mode(mode).map_err(|e| e.to_string());
-        self.window.request_redraw();
+        self.window.window().request_redraw();
         r
     }
 }
@@ -359,11 +486,36 @@ impl Host for KmsHost {
 /// The UI is designed for 1920x1080: other sizes draw the same layout
 /// scaled to fit (2160p at 2x, 720p at 2/3). On a screen that isn't 16:9
 /// it sits centred, with black bars (see app.slint).
-fn fit_window(window: &MinimalSoftwareWindow, (w, h): (u32, u32)) {
+fn fit_window(window: &slint::Window, (w, h): (u32, u32)) {
     let scale = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
     window.set_size(PhysicalSize::new(w, h));
     window.request_redraw();
+}
+
+/// The window the policy's renderer draws: the GPU's if it can, else the
+/// CPU's, which always can; and why the GPU couldn't.
+fn ui_window(policy: &DisplayPolicy, display: &KmsDisplay) -> (UiWindow, Option<String>) {
+    if policy.renderer == Renderer::Gpu {
+        let gpu = display
+            .render_node()
+            .ok_or_else(|| "the card has no render node".to_string())
+            .and_then(|node| gpu::Gl::open(&node, display.size()))
+            .and_then(|gl| GpuWindow::new(gl).map_err(|e| e.to_string()));
+        let why = match gpu {
+            Ok(w) => return (UiWindow::Gpu(w), None),
+            Err(e) => e,
+        };
+        log::warn!("display: the GPU can't draw the UI ({why}); the CPU draws it");
+        return (cpu_window(), Some(why));
+    }
+    (cpu_window(), None)
+}
+
+/// Slint always draws into the same RAM frame (the shadow), which keeps
+/// last frame's pixels: only what changed is redrawn.
+fn cpu_window() -> UiWindow {
+    UiWindow::Cpu(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -377,9 +529,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (w, h) = display.size();
     let display = Rc::new(RefCell::new(display));
 
-    // Slint always draws into the same RAM frame (the shadow), which keeps
-    // last frame's pixels: only what changed is redrawn.
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let (window, why_cpu) = ui_window(&policy, &display.borrow());
+    let ui_renderer = window.renderer(why_cpu);
+    log::info!("display: the UI is drawn by the {}", window.describe());
     let (tx, rx) = mpsc::channel();
     let blanked = Rc::new(Cell::new(false));
     let video: Rc<RefCell<Option<VideoLayer>>> = Rc::new(RefCell::new(None));
@@ -400,7 +552,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }))
     .map_err(|e| format!("{e:?}"))?;
 
-    fit_window(&window, (w, h));
+    fit_window(window.window(), (w, h));
 
     // Input thread: evdev -> actions.
     let keymap = Keymap::load("evdev")?;
@@ -422,7 +574,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = AppWindow::new()?;
     ui.show()?;
-    let host = Rc::new(KmsHost { display, video, redraw_all, planes_refused, blanked, window: window.clone(), spare: RefCell::new(None) });
+    let host = Rc::new(KmsHost { display, video, redraw_all, planes_refused, blanked, window, ui_renderer, spare: RefCell::new(None) });
     crate::start(&ui, services::Services::start(crate::service_sink()), host, Some(Duration::from_millis(1200)));
     let r = ui.run();
     crate::with_shell(|s| s.flush_settings());
