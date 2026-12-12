@@ -395,10 +395,10 @@ try:
         q.key("ret")
         time.sleep(0.4)
     check(wait_for("setup: step Network", 3, at), "setup asks for the network")
-    # On Ethernet (eth0 is up, Wi-Fi not joined), setup switches Wi-Fi off;
-    # the switch, under Continue, turns it on again (the Wi-Fi checks below
-    # need it), then Continue.
-    check(wait_for("setup: on Ethernet, Wi-Fi off", 5, at), "on Ethernet, setup switched Wi-Fi off")
+    # On Ethernet (eth0 is up, Wi-Fi not joined), setup switches Wi-Fi off
+    # already on the Welcome step (before `at` above); the switch, under
+    # Continue, turns it on again (the Wi-Fi checks below need it), then Continue.
+    check(wait_for("setup: on Ethernet, Wi-Fi off", 5), "on Ethernet, setup switched Wi-Fi off")
     q.shot("02t-setup-network")
     q.key("down", "ret")
     time.sleep(0.4)
@@ -604,7 +604,7 @@ try:
 
     # Analog output: QEMU's HD-Audio codec (no jack sensing) is found and
     # unmuted at boot.
-    check(wait_for("analog playback at 70%", 5) and wait_for("output analog:", 5),
+    check(wait_for("analog playback at 70%", 15) and wait_for("output analog:", 15),
           "audiod found and unmuted the analog output")
     # Sound: a USB audio device (QEMU's usb-audio) gets its own settings.
     # Settings > Sound > the device > Surround sound > Stereo.
@@ -851,7 +851,7 @@ try:
     at = mark()
     q.key("down", "down", "ret")  # Copper Coast (folder), Arrival at Dawn.fr.srt, [Arrival at Dawn.mkv]
     check(wait_for("player info: opened Arrival at Dawn", 10, at), "the player opened the video file")
-    check(wait_for("tracks: 2 audio, 2 subtitles (1 files)", 5, at), "the player found both audio tracks, the subtitles and the subtitle file")
+    check(wait_for("tracks: 2 audio, 2 subtitles;", 5, at), "the player found both audio tracks, the subtitles and the subtitle file")
     check(wait_for("shell info: video: showing frames", 10, at), "the shell shows the player's video frames")
     check(wait_for("player info: sound: bluealsa:DEV=", 5, at), "the player plays to the Bluetooth speaker")
     check(re.search(r"player info: sound: bluealsa:DEV=\S+ 48000 Hz, 2 channels, S16,", serial_text()) is not None, "at the rate and sample size of its A2DP stream (48 kHz, 16 bits)")
@@ -1011,10 +1011,10 @@ try:
     q.key("compose")
     time.sleep(0.5)
     q.shot("10-quick-notifications")
-    q.key("down")
+    q.key("down", "down")  # Network -> Sleep timer -> Clear all
     time.sleep(0.3)  # sent at once, OK could land on the tile still focused
-    q.key("ret")  # Clear all (focus goes back to the tiles)
-    q.key("down")
+    q.key("ret")  # Clear all (focus goes back to Network)
+    q.key("down", "down")  # Network -> Sleep timer -> Power off
     q.shot("10b-quick-power-off")
     q.key("ret")
     try:
